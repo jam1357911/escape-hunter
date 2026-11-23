@@ -300,6 +300,38 @@ section('Game state machine');
   side.moveSelectedFugitive(fugitiveTarget.x - activeFugitive.x, fugitiveTarget.y - activeFugitive.y);
   check(side.phase === 'hunters' && side.round === 2, 'one fugitive move ends the round');
 
+  // The next phase defaults to the unit the player moved last.
+  const memory = new Game(makeRng(31), settings('hunters', 3, 2, 0, AI.EASY));
+  memory.newGame();
+  const remembered = memory.cops[1];
+  memory.selectUnit(remembered.id);
+  const memoryTarget = memory.copMoves(remembered)[0];
+  memory.moveSelectedCop(memoryTarget.x - remembered.x, memoryTarget.y - remembered.y);
+  memory.aiFugitiveStep();
+  check(memory.selectedUnit() === remembered, 'the next hunter phase defaults to the last moved hunter');
+
+  const alternative = memory.cops.find((cop) => cop !== remembered && memory.copMoves(cop).length > 0);
+  if (alternative) {
+    memory.selectUnit(alternative.id);
+    const altTarget = memory.copMoves(alternative)[0];
+    memory.moveSelectedCop(altTarget.x - alternative.x, altTarget.y - alternative.y);
+    memory.aiFugitiveStep();
+    check(memory.selectedUnit() === alternative, 'moving another hunter changes the default');
+  } else {
+    check(true, 'moving another hunter changes the default (no alternative)');
+  }
+
+  const memoryF = new Game(makeRng(33), settings('fugitives', 2, 2, 0, AI.EASY));
+  memoryF.newGame();
+  memoryF.aiHunterStep();
+  const rememberedFugitive = memoryF.activeFugitives()[1] || memoryF.activeFugitives()[0];
+  memoryF.selectUnit(rememberedFugitive.id);
+  const fugitiveStep = memoryF.fugitiveMoves(rememberedFugitive)[0];
+  memoryF.moveSelectedFugitive(fugitiveStep.x - rememberedFugitive.x, fugitiveStep.y - rememberedFugitive.y);
+  memoryF.aiHunterStep();
+  check(memoryF.selectedUnit() === rememberedFugitive,
+    'the next fugitive phase defaults to the last moved fugitive');
+
   // Capture ends a one-fugitive hunt immediately.
   const capture = new Game(makeRng(3), settings('hunters', 1, 1, 40));
   capture.newGame();

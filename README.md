@@ -71,7 +71,9 @@ The unit you have selected has a cyan ring and blue dots on its legal steps.
 Click / tap any of your movable units to select it, or press **1–5**; then
 move it one tile. On phones, the **SWAP** button to the right of the arrow pad
 cycles through your movable units. The selection is free — there is no forced
-order — but only one unit on your side moves per round.
+order — but only one unit on your side moves per round. When your next phase
+starts, the unit you moved last is selected again by default (if it can still
+move), so repeated turns can keep advancing the same unit.
 
 ![Playing as the fugitives](docs/screenshot-web-fugitive.png)
 

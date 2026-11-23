@@ -1503,6 +1503,7 @@
       this.round = 1;
       this.phase = 'hunters';
       this.selectedUnitId = null;
+      this.lastMovedUnitId = null;
       this.caught = 0;
       this.escaped = 0;
       this.outcome = null;
@@ -1528,6 +1529,7 @@
       this.fugitiveAI.random = this.rng;
       this.round = 1;
       this.selectedUnitId = null;
+      this.lastMovedUnitId = null;
       this.caught = 0;
       this.escaped = 0;
       this.outcome = null;
@@ -1600,7 +1602,10 @@
       this.phase = 'hunters';
       this.selectedUnitId = null;
       if (this.playerSide !== 'hunters') return;
-      const movable = this.cops.find((cop) => this.copMoves(cop).length > 0) || null;
+      const preferred = this.lastMovedUnitId ? this.copById(this.lastMovedUnitId) : null;
+      const movable = preferred && this.copMoves(preferred).length > 0
+        ? preferred
+        : this.cops.find((cop) => this.copMoves(cop).length > 0);
       this.selectedUnitId = movable ? movable.id : null;
     }
 
@@ -1608,7 +1613,10 @@
       this.phase = 'fugitives';
       this.selectedUnitId = null;
       if (this.playerSide !== 'fugitives') return;
-      const movable = this.activeFugitives().find((fugitive) => this.fugitiveMoves(fugitive).length > 0) || null;
+      const preferred = this.lastMovedUnitId ? this.fugitiveById(this.lastMovedUnitId) : null;
+      const movable = preferred && preferred.status === 'active' && this.fugitiveMoves(preferred).length > 0
+        ? preferred
+        : this.activeFugitives().find((fugitive) => this.fugitiveMoves(fugitive).length > 0);
       this.selectedUnitId = movable ? movable.id : null;
     }
 
@@ -1640,7 +1648,9 @@
       if (!cop) return { kind: 'ignored' };
       const target = { x: cop.x + dx, y: cop.y + dy };
       if (!this.copMoves(cop).some((cell) => same(cell, target))) return { kind: 'blocked' };
-      return this._applyHunterMove(cop, target);
+      const result = this._applyHunterMove(cop, target);
+      this.lastMovedUnitId = cop.id;
+      return result;
     }
 
     moveSelectedFugitive(dx, dy) {
@@ -1649,7 +1659,9 @@
       if (!fugitive) return { kind: 'ignored' };
       const target = { x: fugitive.x + dx, y: fugitive.y + dy };
       if (!this.fugitiveMoves(fugitive).some((cell) => same(cell, target))) return { kind: 'blocked' };
-      return this._applyFugitiveMove(fugitive, target);
+      const result = this._applyFugitiveMove(fugitive, target);
+      this.lastMovedUnitId = fugitive.id;
+      return result;
     }
 
     _applyHunterMove(cop, target) {
