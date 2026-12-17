@@ -168,7 +168,11 @@ estimates. The score also compares each fugitive's distance to an exit with the
 nearest hunter's distance to that exit, so hunters are rewarded for cutting off
 doors and fugitives prefer an unguarded route. It adds penalties for fugitives
 under immediate threat or stuck in a dead end, and guaranteed next-move escapes
-or captures are resolved at the horizon. The search uses iterative deepening
+or captures are resolved at the horizon. For multiple units, every nearby hunter
+contributes to the pressure on a fugitive (not only the closest one), hunters
+are rewarded for closing from different sides and avoiding clumping, and
+fugitives are rewarded for keeping safe escape squares and spreading out so one
+hunter cannot pin several at once. The search uses iterative deepening
 with alpha-beta pruning, killer moves and a wall-clock/node budget; the root
 considers every legal move, and each node keeps only the sixteen best-ordered
 moves so a decision stays responsive even at 5 vs 5. It also knows the round

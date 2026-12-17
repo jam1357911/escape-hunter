@@ -1233,6 +1233,7 @@
       this.aborted = false;
       this.deadline = Infinity;
       this.killers = [];
+      this.copWeights = [12, 7, 4, 2, 1];
       this.exitDistance = grid.exits.length
         ? Pathfinding.distanceField(grid, grid.exits)
         : new Map();
@@ -1585,6 +1586,7 @@
 
       let bestFugitiveScore = -Infinity;
       let totalFugitiveScore = 0;
+      const copWeights = this.copWeights;
 
       for (const fugitive of active) {
         let exitScore = 0;
@@ -1603,14 +1605,23 @@
           }
         }
 
-        let nearestHunter = Infinity;
+        // Every nearby cop contributes, not only the closest one. This makes
+        // a second or third hunter moving in from another side worth points,
+        // which is what turns a chase into an encirclement.
+        const copDistances = [];
         for (const cop of state.cops) {
           const distance = this._distance(cop, fugitive);
-          if (distance < nearestHunter) nearestHunter = distance;
+          copDistances.push(Number.isFinite(distance) ? distance : 0);
         }
-        if (!Number.isFinite(nearestHunter)) nearestHunter = 0;
+        copDistances.sort((a, b) => a - b);
+        let nearestHunter = copDistances.length ? copDistances[0] : 0;
+        let safety = 0;
+        for (let index = 0; index < copDistances.length && index < copWeights.length; index++) {
+          safety += copDistances[index] * copWeights[index];
+        }
 
         let mobility = 0;
+        let safeMobility = 0;
         for (const [dx, dy] of DIRS) {
           const nx = fugitive.x + dx;
           const ny = fugitive.y + dy;
@@ -1619,12 +1630,25 @@
           if (state.fugitives.some((other) =>
             other !== fugitive && other.status === 'active' && other.x === nx && other.y === ny)) continue;
           mobility += 1;
+          // Moving next to a hunter is a losing move on the next hunter turn;
+          // count only moves that do not step into an immediate capture.
+          let safe = true;
+          for (const cop of state.cops) {
+            if (this._distance(cop, { x: nx, y: ny }) <= 1) {
+              safe = false;
+              break;
+            }
+          }
+          if (safe) safeMobility += 1;
         }
 
         let score = exitScore;
-        score += nearestHunter * 12;
+        score += safety;
         score += mobility * 1.5;
+        score += safeMobility * 18;
         if (mobility <= 1) score -= 90;
+        if (safeMobility === 0) score -= 150;
+        else if (safeMobility === 1) score -= 30;
         if (nearestHunter <= 1) score -= 320;
         else if (nearestHunter === 2) score -= 25;
 
@@ -1635,7 +1659,27 @@
       // One escape wins for the fugitive team, so the strongest fugitive
       // dominates while the rest add a smaller redundancy bonus. Capturing
       // any fugitive also removes its score from the total.
-      let base = bestFugitiveScore * 0.7 + totalFugitiveScore * 0.3 + active.length * 40;
+      let base = bestFugitiveScore * 0.7 + totalFugitiveScore * 0.3 + active.length * 45;
+
+      // Hunters should fan out and pinch from different sides; fugitives
+      // should spread out so one hunter cannot pin several of them at once.
+      let copClumping = 0;
+      for (let i = 0; i < state.cops.length; i++) {
+        for (let j = i + 1; j < state.cops.length; j++) {
+          const distance = this._distance(state.cops[i], state.cops[j]);
+          if (distance <= 2) copClumping += 3 - distance;
+        }
+      }
+      base += copClumping * 12;
+
+      let fugitiveClumping = 0;
+      for (let i = 0; i < active.length; i++) {
+        for (let j = i + 1; j < active.length; j++) {
+          const distance = this._distance(active[i], active[j]);
+          if (distance <= 4) fugitiveClumping += 5 - distance;
+        }
+      }
+      base -= fugitiveClumping * 10;
 
       if (state.phase === 'hunters' && active.length > 1) {
         const canCapture = state.cops.some((cop) =>
