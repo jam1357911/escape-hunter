@@ -216,6 +216,17 @@ section('Fugitive AI (adversarial search)');
     0
   );
   check(escapeMove && escapeGrid.isExit(escapeMove.x, escapeMove.y), 'the search takes a winning exit move');
+
+  const nightmare = new FugitiveAI(AI.NIGHTMARE);
+  const nightmareMove = nightmare.chooseMove(
+    escapeGrid,
+    [{ x: 1, y: 1 }],
+    [{ id: 'f0', x: 4, y: 3, status: 'active' }],
+    1,
+    1
+  );
+  check(nightmareMove && escapeGrid.isExit(nightmareMove.x, nightmareMove.y),
+    'the deepest search sees the winning exit even under a round limit');
 }
 
 section('Hunter AI (adversarial search)');
@@ -240,6 +251,10 @@ section('Hunter AI (adversarial search)');
   const easyCop = easyMove ? [hunter][easyMove.unit] : null;
   check(easyMove && grid.isWalkable(easyMove.x, easyMove.y), 'an easy hunter returns a walkable tile');
   check(easyMove && easyCop && manhattan(easyMove, easyCop) === 1, 'an easy hunter moves exactly one tile');
+
+  const capped = new HunterAI(AI.NIGHTMARE);
+  const cappedMove = capped.chooseMove(grid, [hunter], [fugitive], 1, 1);
+  check(cappedMove && same(cappedMove, fugitive), 'the deepest hunter captures even on the final allowed round');
 }
 
 // --------------------------------------------------------- game state ----

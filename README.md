@@ -162,10 +162,17 @@ search node is one phase of the real game:
 
 The leaf score rewards the fugitive side for being close to an exit, far from
 the nearest hunter, having open moves and keeping more fugitives alive; the
-hunter side gets the negation. Exits are measured with a BFS distance field,
-and the score adds penalties for fugitives under immediate threat or stuck in
-a dead end. Each node keeps only the twelve best-ordered moves, and a node cap
-keeps a decision responsive even at 5 vs 5.
+hunter side gets the negation. Distances are true BFS path distances through
+the maze (cached per cell and invalidated when the map changes), not Manhattan
+estimates. The score also compares each fugitive's distance to an exit with the
+nearest hunter's distance to that exit, so hunters are rewarded for cutting off
+doors and fugitives prefer an unguarded route. It adds penalties for fugitives
+under immediate threat or stuck in a dead end, and guaranteed next-move escapes
+or captures are resolved at the horizon. The search uses iterative deepening
+with alpha-beta pruning, killer moves and a wall-clock/node budget; the root
+considers every legal move, and each node keeps only the sixteen best-ordered
+moves so a decision stays responsive even at 5 vs 5. It also knows the round
+limit, so the AI plays the clock when relevant.
 
 Difficulty is the search depth:
 
@@ -175,8 +182,8 @@ Difficulty is the search depth:
 | **Normal** | 2 plies | sees the immediate answer |
 | **Hard** | 3 plies | sees several moves ahead |
 | **Expert** | 4 plies | plans further ahead with more pruning |
-| **Max** | 6 plies | deepest search; slowest but strongest |
-| **Nightmare** | 8 plies | the strongest line the search can find |
+| **Max** | 8 plies | deepest search; slowest but strongest |
+| **Nightmare** | 12 plies | the strongest line the search can find |
 
 The AI starts on **Nightmare** (a saved lower setting is nudged to Nightmare
 once); lower it from the dropdown if you want an easier hunt. The search

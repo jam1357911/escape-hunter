@@ -741,8 +741,8 @@
     { name: 'Normal', hint: 'Searches two moves ahead.', hunterHint: 'Hunters search two moves ahead.' },
     { name: 'Hard', hint: 'Searches three moves ahead.', hunterHint: 'Hunters search three moves ahead.' },
     { name: 'Expert', hint: 'Searches four moves ahead with alpha-beta pruning.', hunterHint: 'Hunters search four moves ahead with alpha-beta pruning.' },
-    { name: 'Max', hint: 'Searches six moves ahead with alpha-beta pruning.', hunterHint: 'Hunters search six moves ahead with alpha-beta pruning.' },
-    { name: 'Nightmare', hint: 'Searches eight moves ahead; the strongest search.', hunterHint: 'Hunters search eight moves ahead; the strongest search.' }
+    { name: 'Max', hint: 'Searches eight moves ahead with alpha-beta pruning.', hunterHint: 'Hunters search eight moves ahead with alpha-beta pruning.' },
+    { name: 'Nightmare', hint: 'Searches twelve moves ahead; the strongest search.', hunterHint: 'Hunters search twelve moves ahead; the strongest search.' }
   ];
 
   // Rounds until the AI side stops dodging and commits (fugitive AI only).
@@ -760,6 +760,11 @@
   const manhattan = (a, b) => Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
   const chebyshev = (a, b) => Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
   const idOf = (grid, cell) => cell.y * grid.w + cell.x;
+
+  // Cached wall-only BFS distance fields, invalidated whenever a grid changes.
+  const AI_UNREACHABLE = 30000;
+  const AI_DISTANCE_FIELDS = new WeakMap();
+  const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
   function snapMapSize(value) {
     const numeric = clamp(Math.round(Number(value) || 15), 9, 19);
@@ -799,6 +804,7 @@
     }
 
     reset() {
+      AI_DISTANCE_FIELDS.delete(this);
       this.tiles = Array.from({ length: this.h }, () => new Array(this.w).fill(TILE.FLOOR));
       this.exits = [];
       for (let x = 0; x < this.w; x++) {
@@ -817,6 +823,7 @@
 
     setTile(x, y, tile) {
       if (!this.inBounds(x, y)) return;
+      AI_DISTANCE_FIELDS.delete(this);
       this.tiles[y][x] = tile;
       if (tile === TILE.EXIT) {
         if (!this.exits.some((cell) => cell.x === x && cell.y === y)) this.exits.push({ x, y });
@@ -1216,17 +1223,24 @@
       this.side = side; // 'hunters' or 'fugitives'
       this.difficulty = difficulty;
       this.random = random;
-      this.depths = [1, 2, 3, 4, 6, 8];
-      this.branchLimit = 12;
-      this.maxNodes = 60000;
+      this.depths = [1, 2, 3, 4, 8, 12];
+      this.branchLimit = 16;
+      // Per-iteration node cap plus a total time budget; iterative deepening
+      // discards an unfinished iteration instead of biasing the root moves.
+      this.maxNodes = [3000, 6000, 12000, 24000, 60000, 120000][difficulty] || 60000;
+      this.timeBudgets = [25, 50, 90, 140, 220, 350];
       this.nodes = 0;
+      this.aborted = false;
+      this.deadline = Infinity;
+      this.killers = [];
       this.exitDistance = grid.exits.length
         ? Pathfinding.distanceField(grid, grid.exits)
         : new Map();
     }
 
     bestMove(state) {
-      const moves = this._moves(state);
+      // The root considers every legal move, not just the top branchLimit.
+      const moves = this._moves(state, Infinity, -1);
       if (moves.length === 0) return null;
 
       // Easy still has a little randomness so it can be beaten.
@@ -1234,48 +1248,91 @@
         return moves[Math.floor(this.random() * moves.length)];
       }
 
-      const depth = this.depths[this.difficulty] || 2;
+      const targetDepth = this.depths[this.difficulty] || 2;
+      let ordered = moves;
       let best = moves[0];
-      let bestScore = -Infinity;
-      let ties = [];
+      this.deadline = nowMs() + (this.timeBudgets[this.difficulty] || 350);
 
-      for (const move of moves) {
-        const next = this._clone(state);
-        this._apply(next, move);
-        const score = this._search(next, depth - 1, -Infinity, Infinity);
-        if (score > bestScore + 1e-9) {
-          bestScore = score;
-          best = move;
-          ties = [move];
-        } else if (Math.abs(score - bestScore) <= 1e-9) {
-          ties.push(move);
+      // Iterative deepening keeps the best move from the last fully completed
+      // depth, so a node-cap cutoff never turns later root moves into shallow
+      // one-ply checks.
+      for (let depth = 1; depth <= targetDepth; depth++) {
+        this.nodes = 0;
+        this.aborted = false;
+        this.killers = Array.from({ length: targetDepth + 2 }, () => []);
+        let iterBest = null;
+        let iterScore = -Infinity;
+        let alpha = -Infinity;
+
+        for (const move of ordered) {
+          const next = this._clone(state);
+          this._apply(next, move);
+          const score = this._search(next, depth - 1, alpha, Infinity, 1);
+          if (this.aborted) break;
+          if (score > iterScore) {
+            iterScore = score;
+            iterBest = move;
+          }
+          if (score > alpha) alpha = score;
         }
+
+        if (this.aborted || !iterBest) break;
+        best = iterBest;
+        ordered = [iterBest, ...ordered.filter((move) => move !== iterBest)];
       }
 
-      if (ties.length > 1) return ties[Math.floor(this.random() * ties.length)];
       return best;
     }
 
-    _search(state, depth, alpha, beta) {
+    _search(state, depth, alpha, beta, ply) {
       this.nodes += 1;
+      if (this.nodes > this.maxNodes ||
+        (this.nodes > 256 && (this.nodes & 127) === 0 && nowMs() > this.deadline)) {
+        this.aborted = true;
+        return 0;
+      }
+
       const outcome = this._outcome(state);
       if (outcome) {
         // Prefer faster wins and slower losses.
         return outcome === this.side ? 1000000 + depth : -1000000 - depth;
       }
-      if (depth <= 0 || this.nodes > this.maxNodes) return this._evaluate(state);
 
-      const moves = this._moves(state);
-      if (moves.length === 0) return this._evaluate(state);
+      if (depth <= 0) {
+        // Resolve a guaranteed next-move escape or capture at the horizon so
+        // the evaluation does not reward a position that is already decided.
+        const tactic = this._immediateOutcome(state);
+        if (tactic) return tactic === this.side ? 1000000 : -1000000;
+        return this._evaluate(state);
+      }
+
+      const moves = this._moves(state, this.branchLimit, ply);
+      if (moves.length === 0) {
+        // A blocked side passes its phase; this costs one search ply.
+        if (depth <= 1) return this._evaluate(state);
+        const next = this._clone(state);
+        if (state.phase === 'hunters') {
+          next.phase = 'fugitives';
+        } else {
+          next.phase = 'hunters';
+          next.round += 1;
+        }
+        return this._search(next, depth - 1, alpha, beta, ply + 1);
+      }
 
       if (state.phase === this.side) {
         let value = -Infinity;
         for (const move of moves) {
           const next = this._clone(state);
           this._apply(next, move);
-          value = Math.max(value, this._search(next, depth - 1, alpha, beta));
-          alpha = Math.max(alpha, value);
-          if (alpha >= beta) break;
+          const child = this._search(next, depth - 1, alpha, beta, ply + 1);
+          if (this.aborted) return 0;
+          if (child > value) value = child;
+          if (value > alpha) alpha = value;
+          if (alpha >= beta) {
+            this._rememberKiller(ply, move);
+            break;
+          }
         }
         return value;
       }
@@ -1284,16 +1341,47 @@
       for (const move of moves) {
         const next = this._clone(state);
         this._apply(next, move);
-        value = Math.min(value, this._search(next, depth - 1, alpha, beta));
-        beta = Math.min(beta, value);
-        if (alpha >= beta) break;
+        const child = this._search(next, depth - 1, alpha, beta, ply + 1);
+        if (this.aborted) return 0;
+        if (child < value) value = child;
+        if (value < beta) beta = value;
+        if (alpha >= beta) {
+          this._rememberKiller(ply, move);
+          break;
+        }
       }
       return value;
     }
 
+    _immediateOutcome(state) {
+      const active = state.fugitives.filter((fugitive) => fugitive.status === 'active');
+      if (state.phase === 'fugitives') {
+        for (const fugitive of active) {
+          for (const [dx, dy] of DIRS) {
+            const x = fugitive.x + dx;
+            const y = fugitive.y + dy;
+            if (!this.grid.isExit(x, y)) continue;
+            if (state.cops.some((cop) => cop.x === x && cop.y === y)) continue;
+            if (state.fugitives.some((other) =>
+              other !== fugitive && other.status === 'active' && other.x === x && other.y === y)) continue;
+            return 'fugitives';
+          }
+        }
+        return null;
+      }
+      if (active.length === 1) {
+        const prey = active[0];
+        if (state.cops.some((cop) => manhattan(cop, prey) === 1)) return 'hunters';
+      }
+      return null;
+    }
+
     _outcome(state) {
-      if (state.fugitives.some((fugitive) => fugitive.status === 'escaped')) return 'fugitives';
+      if (state.timeout || state.fugitives.some((fugitive) => fugitive.status === 'escaped')) return 'fugitives';
       if (!state.fugitives.some((fugitive) => fugitive.status === 'active')) return 'hunters';
+      // Every round ends after the fugitive acts, so once the clock is reached
+      // with a fugitive still free the fugitive side wins on time.
+      if (state.roundLimit > 0 && state.phase === 'fugitives' && state.round >= state.roundLimit) return 'fugitives';
       return null;
     }
 
@@ -1307,11 +1395,13 @@
           status: fugitive.status
         })),
         phase: state.phase,
-        round: state.round
+        round: state.round,
+        roundLimit: state.roundLimit,
+        timeout: state.timeout
       };
     }
 
-    _moves(state) {
+    _moves(state, limit = this.branchLimit, ply = -1) {
       const moves = [];
       if (state.phase === 'hunters') {
         for (let unit = 0; unit < state.cops.length; unit++) {
@@ -1339,29 +1429,108 @@
           }
         }
       }
+      if (moves.length === 0) return moves;
 
-      moves.sort((a, b) => this._moveScore(state, b) - this._moveScore(state, a));
-      return moves.slice(0, this.branchLimit);
+      const killerMoves = (ply >= 0 && ply < this.killers.length) ? this.killers[ply] : null;
+      for (const move of moves) {
+        move._order = this._moveScore(state, move);
+        if (killerMoves && killerMoves.includes(this._moveKey(move)) && move._order < 100000) {
+          move._order += 50000;
+        }
+      }
+      moves.sort((a, b) => b._order - a._order);
+      if (Number.isFinite(limit)) return moves.slice(0, limit);
+      return moves;
+    }
+
+    _moveKey(move) {
+      return (move.unit * 32 + move.y) * 32 + move.x;
+    }
+
+    _rememberKiller(ply, move) {
+      if (move._order >= 100000) return;
+      const list = this.killers[ply];
+      if (!list) return;
+      const key = this._moveKey(move);
+      if (list[0] === key) return;
+      list.unshift(key);
+      if (list.length > 2) list.pop();
     }
 
     _moveScore(state, move) {
       if (state.phase === 'hunters') {
         if (state.fugitives.some((fugitive) =>
-          fugitive.status === 'active' && fugitive.x === move.x && fugitive.y === move.y)) return 10000;
+          fugitive.status === 'active' && fugitive.x === move.x && fugitive.y === move.y)) return 100000;
         let nearest = Infinity;
         for (const fugitive of state.fugitives) {
           if (fugitive.status !== 'active') continue;
-          nearest = Math.min(nearest, manhattan(move, fugitive));
+          const distance = this._distance(fugitive, move);
+          if (distance < nearest) nearest = distance;
         }
-        return 1000 - nearest * 10;
+        let score = 1000 - (Number.isFinite(nearest) ? nearest * 10 : 0);
+        if (this.grid.isExit(move.x, move.y)) score += 150;
+        return score;
       }
 
-      if (this.grid.isExit(move.x, move.y)) return 10000;
+      if (this.grid.isExit(move.x, move.y)) return 100000;
       const nearestExit = this._exitDistanceAt(move.x, move.y);
       let nearestHunter = Infinity;
-      for (const cop of state.cops) nearestHunter = Math.min(nearestHunter, manhattan(move, cop));
-      const exitPenalty = Number.isFinite(nearestExit) ? nearestExit * 10 : 0;
-      return 1000 - exitPenalty + nearestHunter * 2;
+      for (const cop of state.cops) {
+        const distance = this._distance(cop, move);
+        if (distance < nearestHunter) nearestHunter = distance;
+      }
+      let score = 1000;
+      if (Number.isFinite(nearestExit)) score -= nearestExit * 10;
+      if (Number.isFinite(nearestHunter)) {
+        score += Math.min(nearestHunter, 12) * 4;
+        if (nearestHunter <= 1) score -= 400;
+      }
+      return score;
+    }
+
+    _distanceField(origin) {
+      let cache = AI_DISTANCE_FIELDS.get(this.grid);
+      if (!cache) {
+        cache = new Map();
+        AI_DISTANCE_FIELDS.set(this.grid, cache);
+      }
+      const originId = origin.y * this.grid.w + origin.x;
+      const cached = cache.get(originId);
+      if (cached) return cached;
+
+      const field = new Int16Array(this.grid.w * this.grid.h);
+      field.fill(AI_UNREACHABLE);
+      if (this.grid.isWalkable(origin.x, origin.y)) {
+        const queue = new Int32Array(this.grid.w * this.grid.h);
+        let head = 0;
+        let tail = 0;
+        field[originId] = 0;
+        queue[tail++] = originId;
+        while (head < tail) {
+          const current = queue[head++];
+          const x = current % this.grid.w;
+          const y = (current - x) / this.grid.w;
+          const nextDistance = field[current] + 1;
+          for (const [dx, dy] of DIRS) {
+            const nx = x + dx;
+            const ny = y + dy;
+            if (!this.grid.isWalkable(nx, ny)) continue;
+            const nextId = ny * this.grid.w + nx;
+            if (field[nextId] !== AI_UNREACHABLE) continue;
+            field[nextId] = nextDistance;
+            queue[tail++] = nextId;
+          }
+        }
+      }
+      cache.set(originId, field);
+      return field;
+    }
+
+    _distance(from, to) {
+      if (from.x === to.x && from.y === to.y) return 0;
+      const field = this._distanceField(from);
+      const distance = field[to.y * this.grid.w + to.x];
+      return distance === AI_UNREACHABLE ? Infinity : distance;
     }
 
     _apply(state, move) {
@@ -1384,6 +1553,10 @@
         fugitive.status = 'escaped';
         return;
       }
+      if (state.roundLimit > 0 && state.round >= state.roundLimit) {
+        state.timeout = true;
+        return;
+      }
       state.phase = 'hunters';
       state.round += 1;
     }
@@ -1392,40 +1565,85 @@
       const active = state.fugitives.filter((fugitive) => fugitive.status === 'active');
       if (active.length === 0) return this.side === 'hunters' ? 1000000 : -1000000;
 
-      let minExit = Infinity;
-      let maxSafety = -Infinity;
-      let mobility = 0;
-      let threats = 0;
-      let deadEnds = 0;
+      const hasExits = this.grid.exits.length > 0;
+      const exitWeight = 12 + Math.min(state.round, 40) * 0.4;
+      const raceWeight = 8;
+
+      // How soon can any hunter block each exit? A hunter that moves first
+      // wins a tie, so a fugitive needs a strictly smaller path distance to
+      // reach an exit before it is shut off.
+      const hunterExitDistance = hasExits
+        ? this.grid.exits.map((exit) => {
+          let nearest = Infinity;
+          for (const cop of state.cops) {
+            const distance = this._distance(cop, exit);
+            if (distance < nearest) nearest = distance;
+          }
+          return nearest;
+        })
+        : [];
+
+      let bestFugitiveScore = -Infinity;
+      let totalFugitiveScore = 0;
 
       for (const fugitive of active) {
-        const nearestExit = this._exitDistanceAt(fugitive.x, fugitive.y);
-        minExit = Math.min(minExit, nearestExit);
+        let exitScore = 0;
+        if (hasExits) {
+          const nearestExitDistance = this._exitDistanceAt(fugitive.x, fugitive.y);
+          if (Number.isFinite(nearestExitDistance)) exitScore -= nearestExitDistance * exitWeight;
+          let bestMargin = -Infinity;
+          for (let index = 0; index < this.grid.exits.length; index++) {
+            const fugitiveDistance = this._distance(fugitive, this.grid.exits[index]);
+            if (!Number.isFinite(fugitiveDistance)) continue;
+            const margin = hunterExitDistance[index] - fugitiveDistance;
+            if (margin > bestMargin) bestMargin = margin;
+          }
+          if (Number.isFinite(bestMargin)) {
+            exitScore += clamp(bestMargin, -6, 6) * raceWeight;
+          }
+        }
 
         let nearestHunter = Infinity;
-        for (const cop of state.cops) nearestHunter = Math.min(nearestHunter, manhattan(fugitive, cop));
-        maxSafety = Math.max(maxSafety, nearestHunter);
-        if (nearestHunter <= 1) threats += 1;
+        for (const cop of state.cops) {
+          const distance = this._distance(cop, fugitive);
+          if (distance < nearestHunter) nearestHunter = distance;
+        }
+        if (!Number.isFinite(nearestHunter)) nearestHunter = 0;
 
-        const moves = this.grid.neighbors(fugitive.x, fugitive.y).length;
-        mobility += moves;
-        if (moves <= 1) deadEnds += 1;
+        let mobility = 0;
+        for (const [dx, dy] of DIRS) {
+          const nx = fugitive.x + dx;
+          const ny = fugitive.y + dy;
+          if (!this.grid.isWalkable(nx, ny)) continue;
+          if (state.cops.some((cop) => cop.x === nx && cop.y === ny)) continue;
+          if (state.fugitives.some((other) =>
+            other !== fugitive && other.status === 'active' && other.x === nx && other.y === ny)) continue;
+          mobility += 1;
+        }
+
+        let score = exitScore;
+        score += nearestHunter * 12;
+        score += mobility * 1.5;
+        if (mobility <= 1) score -= 90;
+        if (nearestHunter <= 1) score -= 320;
+        else if (nearestHunter === 2) score -= 25;
+
+        if (score > bestFugitiveScore) bestFugitiveScore = score;
+        totalFugitiveScore += score;
       }
 
-      if (!Number.isFinite(minExit)) minExit = 0;
-      if (!Number.isFinite(maxSafety)) maxSafety = 0;
+      // One escape wins for the fugitive team, so the strongest fugitive
+      // dominates while the rest add a smaller redundancy bonus. Capturing
+      // any fugitive also removes its score from the total.
+      let base = bestFugitiveScore * 0.7 + totalFugitiveScore * 0.3 + active.length * 40;
 
-      const exitWeight = 12 + Math.min(state.round, 30) * 0.4;
-      let score =
-        -minExit * exitWeight +
-        maxSafety * 6 +
-        mobility * 0.4 +
-        active.length * 30 -
-        threats * 250 -
-        deadEnds * 80;
+      if (state.phase === 'hunters' && active.length > 1) {
+        const canCapture = state.cops.some((cop) =>
+          active.some((fugitive) => manhattan(cop, fugitive) === 1));
+        if (canCapture) base -= 140;
+      }
 
-      if (this.side === 'hunters') score = -score;
-      return score;
+      return this.side === 'hunters' ? -base : base;
     }
 
     _exitDistanceAt(x, y) {
@@ -1442,7 +1660,7 @@
 
     reset() { /* the search keeps no per-unit memory */ }
 
-    chooseMove(grid, cops, fugitives, round = 0) {
+    chooseMove(grid, cops, fugitives, round = 0, limit = 0) {
       const active = fugitives.filter((fugitive) => fugitive.status === 'active');
       if (active.length === 0) return null;
       const state = {
@@ -1454,7 +1672,9 @@
           status: 'active'
         })),
         phase: 'fugitives',
-        round
+        round,
+        roundLimit: limit || 0,
+        timeout: false
       };
       const search = new AdversarialSearch(grid, 'fugitives', this.difficulty, this.random);
       const move = search.bestMove(state);
@@ -1468,7 +1688,9 @@
       this.random = Math.random;
     }
 
-    chooseMove(grid, cops, fugitives, round = 0) {
+    reset() { /* the search keeps no per-unit memory */ }
+
+    chooseMove(grid, cops, fugitives, round = 0, limit = 0) {
       const active = fugitives.filter((fugitive) => fugitive.status === 'active');
       if (active.length === 0) return null;
       const state = {
@@ -1480,7 +1702,9 @@
           status: 'active'
         })),
         phase: 'hunters',
-        round
+        round,
+        roundLimit: limit || 0,
+        timeout: false
       };
       const search = new AdversarialSearch(grid, 'hunters', this.difficulty, this.random);
       const move = search.bestMove(state);
@@ -1720,7 +1944,7 @@
         this.beginFugitivePhase();
         return { kind: 'skipped' };
       }
-      const choice = this.hunterAI.chooseMove(this.grid, this.cops, this.activeFugitives(), this.round);
+      const choice = this.hunterAI.chooseMove(this.grid, this.cops, this.activeFugitives(), this.round, this.roundLimit);
       if (!choice) {
         this.beginFugitivePhase();
         return { kind: 'skipped' };
@@ -1740,7 +1964,7 @@
         return { kind: 'skipped' };
       }
       const active = this.activeFugitives();
-      const choice = this.fugitiveAI.chooseMove(this.grid, this.cops, active, this.round);
+      const choice = this.fugitiveAI.chooseMove(this.grid, this.cops, active, this.round, this.roundLimit);
       if (!choice) {
         this.skipFugitivePhase();
         return { kind: 'skipped' };
