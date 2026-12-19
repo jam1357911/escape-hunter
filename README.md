@@ -56,9 +56,9 @@ action, so a 2v2 hunt at 30 rounds means each side gets 30 moves. The HUD shows
 ### Stamina and multi-step turns
 
 Every unit has **100 stamina** and can travel several tiles in one turn along a
-path, up to **10 tiles**. Moving `n` tiles costs `n²` stamina (1, 4, 9, 16 …
-100), so longer sprints drain a unit much faster. The number of tiles a unit can
-currently cover is `min(10, floor(sqrt(stamina)))`, with a minimum of one tile.
+path, up to **5 tiles**. Moving `n` tiles costs `n²` stamina (1, 4, 9, 16, 25),
+so longer sprints drain a unit much faster. The number of tiles a unit can
+currently cover is `min(5, floor(sqrt(stamina)))`, with a minimum of one tile.
 
 When stamina is exhausted, the unit is reduced to **one tile per turn**. At the
 start of every new round, all units recover **3 stamina** (capped at 100), so an
@@ -101,11 +101,11 @@ unit.
 The same sequence runs for both sides; only who controls each phase changes.
 
 1. **Hunter phase.** One hunter moves up to its stamina-limited number of tiles
-   (maximum 10) — you choose which one when you play hunters; the AI chooses
+   (maximum 5) — you choose which one when you play hunters; the AI chooses
    when you play fugitives. A hunter blocked by walls or other hunters can be
    left for another round.
 2. **Fugitive phase.** One fugitive moves up to its stamina-limited number of
-   tiles (maximum 10) — you choose which one when you play fugitives; the AI
+   tiles (maximum 5) — you choose which one when you play fugitives; the AI
    chooses when you play hunters. Fugitives cannot step onto a hunter or onto
    each other.
 3. Stepping onto a fugitive captures it. A fugitive that reaches **any** exit

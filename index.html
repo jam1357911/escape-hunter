@@ -745,12 +745,12 @@
     { name: 'Nightmare', hint: 'Searches twelve moves ahead; the strongest search.', hunterHint: 'Hunters search twelve moves ahead; the strongest search.' }
   ];
 
-  // Stamina: a unit can travel up to 10 tiles in one turn while stamina
+  // Stamina: a unit can travel up to 5 tiles in one turn while stamina
   // allows; n tiles cost n^2 stamina, so long sprints drain a unit quickly.
   // Every round all active units slowly recover a little stamina.
   const STAMINA_MAX = 100;
   const STAMINA_REGEN = 3;
-  const MAX_TURN_STEPS = 10;
+  const MAX_TURN_STEPS = 5;
   function staminaCost(steps) { return steps * steps; }
   function maxStepsForStamina(stamina) {
     const value = Number.isFinite(stamina) ? stamina : STAMINA_MAX;

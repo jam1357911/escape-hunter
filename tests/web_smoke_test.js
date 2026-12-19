@@ -440,8 +440,9 @@ section('Stamina and multi-step movement');
   check(maxStepsForStamina(0) === 1, 'an exhausted unit is capped at one tile');
   check(maxStepsForStamina(8) === 2, 'stamina 8 allows two tiles');
   check(maxStepsForStamina(9) === 3, 'stamina 9 allows three tiles');
-  check(maxStepsForStamina(100) === MAX_TURN_STEPS, 'full stamina allows ten tiles');
-  check(staminaCost(1) === 1 && staminaCost(3) === 9 && staminaCost(10) === 100,
+  check(maxStepsForStamina(25) === 5 && maxStepsForStamina(100) === MAX_TURN_STEPS,
+    'full stamina allows five tiles');
+  check(staminaCost(1) === 1 && staminaCost(3) === 9 && staminaCost(5) === 25,
     'moving further costs progressively more stamina');
 
   const runner = new Game(makeRng(101), settings('hunters', 1, 1, 0, AI.NORMAL, 0, 60));
@@ -449,7 +450,7 @@ section('Stamina and multi-step movement');
   const cop = runner.cops[0];
   const options = runner.reachableMoves(cop);
   const far = options.slice().sort((a, b) => b.steps - a.steps)[0];
-  check(far && far.steps === MAX_TURN_STEPS, 'a full-stamina unit can reach up to ten tiles');
+  check(far && far.steps === MAX_TURN_STEPS, 'a full-stamina unit can reach up to five tiles');
   runner.selectUnit(cop.id);
   const startStamina = cop.stamina;
   const result = runner.moveSelectedCopTo(far.x, far.y);
