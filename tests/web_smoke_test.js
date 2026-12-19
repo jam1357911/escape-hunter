@@ -24,7 +24,8 @@ compiled.filename = path.join(os.tmpdir(), 'escape-hunter-logic.js');
 compiled._compile(scriptMatch[1], compiled.filename);
 const {
   Grid, Pathfinding, MapGenerator, FugitiveAI, HunterAI, Game,
-  AI, TILE, same, manhattan, chebyshev, makeRng
+  AI, TILE, same, manhattan, chebyshev, makeRng,
+  STAMINA_MAX, STAMINA_REGEN, MAX_TURN_STEPS, staminaCost, maxStepsForStamina
 } = compiled.exports;
 
 let checks = 0;
@@ -192,7 +193,9 @@ section('Fugitive AI (adversarial search)');
     const unit = move ? fugitives[move.unit] : null;
     check(move !== null && unit, `fugitive difficulty ${difficulty} picks a unit and a move`);
     check(move && grid.isWalkable(move.x, move.y), `fugitive difficulty ${difficulty} returns a walkable tile`);
-    check(move && unit && manhattan(move, unit) === 1, `fugitive difficulty ${difficulty} moves exactly one tile`);
+    check(move && unit && move.steps >= 1 && move.steps <= MAX_TURN_STEPS &&
+      move.steps <= maxStepsForStamina(unit.stamina ?? STAMINA_MAX),
+      `fugitive difficulty ${difficulty} moves within its stamina range`);
     check(move && !cops.some((cop) => same(cop, move)), `fugitive difficulty ${difficulty} never steps onto a hunter`);
     check(move && !fugitives.some((other, index) =>
       index !== move.unit && other.status === 'active' && same(other, move)),
@@ -250,7 +253,12 @@ section('Hunter AI (adversarial search)');
   const easyMove = easy.chooseMove(grid, [hunter], [fugitive], 0);
   const easyCop = easyMove ? [hunter][easyMove.unit] : null;
   check(easyMove && grid.isWalkable(easyMove.x, easyMove.y), 'an easy hunter returns a walkable tile');
-  check(easyMove && easyCop && manhattan(easyMove, easyCop) === 1, 'an easy hunter moves exactly one tile');
+  check(easyMove && easyCop && easyMove.steps >= 1 && easyMove.steps <= MAX_TURN_STEPS,
+    'an easy hunter moves within its stamina range');
+
+  const tired = new HunterAI(AI.EASY);
+  const tiredMove = tired.chooseMove(grid, [{ x: 3, y: 2, stamina: 0 }], [fugitive], 0);
+  check(tiredMove && tiredMove.steps === 1, 'an exhausted unit is limited to one tile');
 
   const capped = new HunterAI(AI.NIGHTMARE);
   const cappedMove = capped.chooseMove(grid, [hunter], [fugitive], 1, 1);
@@ -260,7 +268,7 @@ section('Hunter AI (adversarial search)');
 // --------------------------------------------------------- game state ----
 section('Game state machine');
 {
-  const game = new Game(makeRng(42), settings('hunters', 3, 2, 40));
+  const game = new Game(makeRng(42), settings('hunters', 3, 2, 40, AI.NORMAL, 0, 200));
   game.newGame();
   check(game.cops.length === 3 && game.fugitives.length === 2, 'the requested actor counts are built');
   check(game.phase === 'hunters' && game.round === 1, 'a new game starts on the hunter phase');
@@ -298,8 +306,9 @@ section('Game state machine');
   }
 
   // Playing as the fugitives.
-  const side = new Game(makeRng(9), settings('fugitives', 2, 2, 0, AI.EASY));
+  const side = new Game(makeRng(9), settings('fugitives', 2, 2, 0, AI.EASY, 0, 200));
   side.newGame();
+  side.cops.forEach((cop) => { cop.stamina = 0; });
   check(side.playerSide === 'fugitives' && side.phase === 'hunters', 'the player can take the fugitive side');
   side.aiHunterStep();
   check(side.phase === 'fugitives', 'the AI moves one hunter, then the player acts');
@@ -316,7 +325,7 @@ section('Game state machine');
   check(side.phase === 'hunters' && side.round === 2, 'one fugitive move ends the round');
 
   // The next phase defaults to the unit the player moved last.
-  const memory = new Game(makeRng(31), settings('hunters', 3, 2, 0, AI.EASY));
+  const memory = new Game(makeRng(31), settings('hunters', 3, 2, 0, AI.EASY, 0, 200));
   memory.newGame();
   const remembered = memory.cops[1];
   memory.selectUnit(remembered.id);
@@ -336,8 +345,9 @@ section('Game state machine');
     check(true, 'moving another hunter changes the default (no alternative)');
   }
 
-  const memoryF = new Game(makeRng(33), settings('fugitives', 2, 2, 0, AI.EASY));
+  const memoryF = new Game(makeRng(33), settings('fugitives', 2, 2, 0, AI.EASY, 0, 200));
   memoryF.newGame();
+  memoryF.cops.forEach((cop) => { cop.stamina = 0; });
   memoryF.aiHunterStep();
   const rememberedFugitive = memoryF.activeFugitives()[1] || memoryF.activeFugitives()[0];
   memoryF.selectUnit(rememberedFugitive.id);
@@ -375,6 +385,7 @@ section('Game state machine');
   // The same escape is a win when the player controls the fugitive.
   const reverse = new Game(makeRng(7), settings('fugitives', 1, 1, 0, AI.EASY));
   reverse.newGame();
+  reverse.cops[0].stamina = 0;
   const reverseExit = reverse.grid.exits[0];
   reverse.fugitives[0].x = reverseExit.x;
   reverse.fugitives[0].y = reverseExit.y - 1;
@@ -421,6 +432,45 @@ section('Game state machine');
   timed.skipFugitivePhase();
   check(timed.phase === 'over' && timed.endReason === 'timeout', 'the round limit ends the hunt after the fugitives act');
   check(timed.outcome === 'fugitives' && timed.playerWon === false, 'a hunter player loses on a timeout');
+}
+
+// ------------------------------------------------------ stamina/movement ---
+section('Stamina and multi-step movement');
+{
+  check(maxStepsForStamina(0) === 1, 'an exhausted unit is capped at one tile');
+  check(maxStepsForStamina(8) === 2, 'stamina 8 allows two tiles');
+  check(maxStepsForStamina(9) === 3, 'stamina 9 allows three tiles');
+  check(maxStepsForStamina(100) === MAX_TURN_STEPS, 'full stamina allows ten tiles');
+  check(staminaCost(1) === 1 && staminaCost(3) === 9 && staminaCost(10) === 100,
+    'moving further costs progressively more stamina');
+
+  const runner = new Game(makeRng(101), settings('hunters', 1, 1, 0, AI.NORMAL, 0, 60));
+  runner.newGame();
+  const cop = runner.cops[0];
+  const options = runner.reachableMoves(cop);
+  const far = options.slice().sort((a, b) => b.steps - a.steps)[0];
+  check(far && far.steps === MAX_TURN_STEPS, 'a full-stamina unit can reach up to ten tiles');
+  runner.selectUnit(cop.id);
+  const startStamina = cop.stamina;
+  const result = runner.moveSelectedCopTo(far.x, far.y);
+  check(result.kind === 'moved' && same(cop, far), 'moving to a distant tile moves the whole path');
+  check(cop.stamina === startStamina - staminaCost(far.steps), 'distance deducts the quadratic stamina cost');
+  check(runner.phase === 'fugitives', 'a multi-step move still ends the turn');
+  runner.skipFugitivePhase();
+  check(runner.round === 2 &&
+    cop.stamina === Math.min(STAMINA_MAX, startStamina - staminaCost(far.steps) + STAMINA_REGEN),
+    'round rollover recovers a little stamina');
+
+  const tired = new Game(makeRng(103), settings('hunters', 1, 1, 0, AI.NORMAL, 0, 60));
+  tired.newGame();
+  const tiredCop = tired.cops[0];
+  tiredCop.stamina = 0;
+  const tiredOptions = tired.reachableMoves(tiredCop);
+  check(tiredOptions.length > 0 && tiredOptions.every((move) => move.steps === 1),
+    'an exhausted unit can only move one tile');
+  tired.selectUnit(tiredCop.id);
+  tired.moveSelectedCopTo(tiredOptions[0].x, tiredOptions[0].y);
+  check(tiredCop.stamina === 0, 'stamina never drops below zero');
 }
 
 // --------------------------------------------------------- full battles ---

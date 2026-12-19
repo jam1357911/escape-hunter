@@ -53,27 +53,44 @@ action, so a 2v2 hunt at 30 rounds means each side gets 30 moves. The HUD shows
 
 ![A hunt with no exits and a round limit](docs/screenshot-web-no-exit.png)
 
+### Stamina and multi-step turns
+
+Every unit has **100 stamina** and can travel several tiles in one turn along a
+path, up to **10 tiles**. Moving `n` tiles costs `n²` stamina (1, 4, 9, 16 …
+100), so longer sprints drain a unit much faster. The number of tiles a unit can
+currently cover is `min(10, floor(sqrt(stamina)))`, with a minimum of one tile.
+
+When stamina is exhausted, the unit is reduced to **one tile per turn**. At the
+start of every new round, all units recover **3 stamina** (capped at 100), so an
+out-of-breath unit slowly becomes fast again. Stamina is tracked per unit, so
+rotating between units lets the others recover while still keeping pressure on.
+Bars under each unit on the board show its current stamina; the status line
+shows the selected unit's exact value and its current step limit.
+
 ### Controls
 
 | Input | Action |
 | --- | --- |
-| Arrow keys / WASD | Move the selected unit |
-| Click / tap a neighbouring tile | Move the selected unit there |
+| Click / tap any highlighted tile | Move the selected unit along a path up to its stamina limit |
+| Arrow keys / WASD | Move the selected unit one tile |
+| Shift + Arrow key / WASD | Move as far as possible in that straight direction |
 | Click / tap one of your units | Select that unit |
 | 1–5 | Select one of your units |
 | SWAP (touchpad, right of the arrows) | Select the next movable unit |
-| Swipe on the board | Move the selected unit in that direction |
-| On-screen D-pad (narrow screens) | Move the selected unit |
+| Swipe on the board | Move the selected unit one tile in that direction |
+| On-screen D-pad (narrow screens) | Move the selected unit one tile |
 | R | New hunt |
 | Difficulty dropdown | Switch AI tier immediately |
 
-The unit you have selected has a cyan ring and blue dots on its legal steps.
-Click / tap any of your movable units to select it, or press **1–5**; then
-move it one tile. On phones, the **SWAP** button to the right of the arrow pad
-cycles through your movable units. The selection is free — there is no forced
-order — but only one unit on your side moves per round. When your next phase
-starts, the unit you moved last is selected again by default (if it can still
-move), so repeated turns can keep advancing the same unit.
+The unit you have selected has a cyan ring and blue dots on every tile it can
+reach with its current stamina. Click / tap any of your movable units to select
+it, or press **1–5**; then click a highlighted destination to move there, or use
+the arrows / D-pad for a single step. On phones, the **SWAP** button to the
+right of the arrow pad cycles through your movable units. The selection is free
+— there is no forced order — but only one unit on your side moves per round.
+When your next phase starts, the unit you moved last is selected again by
+default (if it can still move), so repeated turns can keep advancing the same
+unit.
 
 ![Playing as the fugitives](docs/screenshot-web-fugitive.png)
 
@@ -83,12 +100,14 @@ move), so repeated turns can keep advancing the same unit.
 
 The same sequence runs for both sides; only who controls each phase changes.
 
-1. **Hunter phase.** One hunter moves one tile — you choose which one when you
-   play hunters; the AI chooses when you play fugitives. A hunter blocked by
-   walls or other hunters can be left for another round.
-2. **Fugitive phase.** One fugitive moves one tile — you choose which one when
-   you play fugitives; the AI chooses when you play hunters. Fugitives cannot
-   step onto a hunter or onto each other.
+1. **Hunter phase.** One hunter moves up to its stamina-limited number of tiles
+   (maximum 10) — you choose which one when you play hunters; the AI chooses
+   when you play fugitives. A hunter blocked by walls or other hunters can be
+   left for another round.
+2. **Fugitive phase.** One fugitive moves up to its stamina-limited number of
+   tiles (maximum 10) — you choose which one when you play fugitives; the AI
+   chooses when you play hunters. Fugitives cannot step onto a hunter or onto
+   each other.
 3. Stepping onto a fugitive captures it. A fugitive that reaches **any** exit
    escapes, and the first escape decides the hunt immediately.
 4. **Round limit.** When the limit is reached with any fugitive still free,
@@ -172,7 +191,9 @@ or captures are resolved at the horizon. For multiple units, every nearby hunter
 contributes to the pressure on a fugitive (not only the closest one), hunters
 are rewarded for closing from different sides and avoiding clumping, and
 fugitives are rewarded for keeping safe escape squares and spreading out so one
-hunter cannot pin several at once. The search uses iterative deepening
+hunter cannot pin several at once. The AI also evaluates stamina as future
+mobility and searches over multi-step destination moves, so it chooses how far
+to sprint instead of only considering one-tile steps. The search uses iterative deepening
 with alpha-beta pruning, killer moves and a wall-clock/node budget; the root
 considers every legal move, and each node keeps only the sixteen best-ordered
 moves so a decision stays responsive even at 5 vs 5. It also knows the round

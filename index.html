@@ -745,6 +745,18 @@
     { name: 'Nightmare', hint: 'Searches twelve moves ahead; the strongest search.', hunterHint: 'Hunters search twelve moves ahead; the strongest search.' }
   ];
 
+  // Stamina: a unit can travel up to 10 tiles in one turn while stamina
+  // allows; n tiles cost n^2 stamina, so long sprints drain a unit quickly.
+  // Every round all active units slowly recover a little stamina.
+  const STAMINA_MAX = 100;
+  const STAMINA_REGEN = 3;
+  const MAX_TURN_STEPS = 10;
+  function staminaCost(steps) { return steps * steps; }
+  function maxStepsForStamina(stamina) {
+    const value = Number.isFinite(stamina) ? stamina : STAMINA_MAX;
+    return clamp(Math.floor(Math.sqrt(Math.max(0, value))), 1, MAX_TURN_STEPS);
+  }
+
   // Rounds until the AI side stops dodging and commits (fugitive AI only).
   const MAX_ACTORS = 5;
   const MAX_EXITS = 5;
@@ -1225,6 +1237,8 @@
       this.random = random;
       this.depths = [1, 2, 3, 4, 8, 12];
       this.branchLimit = 16;
+      this.rootLimit = 24;
+      this.unitCap = 10;
       // Per-iteration node cap plus a total time budget; iterative deepening
       // discards an unfinished iteration instead of biasing the root moves.
       this.maxNodes = [3000, 6000, 12000, 24000, 60000, 120000][difficulty] || 60000;
@@ -1234,14 +1248,24 @@
       this.deadline = Infinity;
       this.killers = [];
       this.copWeights = [12, 7, 4, 2, 1];
+      this.w = grid.w;
+      this.h = grid.h;
+      this.totalCells = this.w * this.h;
+      this.bfsQueue = new Int32Array(this.totalCells);
+      this.bfsDist = new Int16Array(this.totalCells);
+      this.bfsStamp = new Int32Array(this.totalCells);
+      this.blockStamp = new Int32Array(this.totalCells);
+      this.targetStamp = new Int32Array(this.totalCells);
+      this.visitId = 0;
+      this.occId = 0;
       this.exitDistance = grid.exits.length
         ? Pathfinding.distanceField(grid, grid.exits)
         : new Map();
     }
 
     bestMove(state) {
-      // The root considers every legal move, not just the top branchLimit.
-      const moves = this._moves(state, Infinity, -1);
+      // The root considers the best-ordered destinations up to rootLimit.
+      const moves = this._moves(state, this.rootLimit, -1);
       if (moves.length === 0) return null;
 
       // Easy still has a little randomness so it can be beaten.
@@ -1388,12 +1412,17 @@
 
     _clone(state) {
       return {
-        cops: state.cops.map((cop) => ({ x: cop.x, y: cop.y })),
+        cops: state.cops.map((cop) => ({
+          x: cop.x,
+          y: cop.y,
+          stamina: cop.stamina ?? STAMINA_MAX
+        })),
         fugitives: state.fugitives.map((fugitive) => ({
           id: fugitive.id,
           x: fugitive.x,
           y: fugitive.y,
-          status: fugitive.status
+          status: fugitive.status,
+          stamina: fugitive.stamina ?? STAMINA_MAX
         })),
         phase: state.phase,
         round: state.round,
@@ -1404,42 +1433,88 @@
 
     _moves(state, limit = this.branchLimit, ply = -1) {
       const moves = [];
-      if (state.phase === 'hunters') {
-        for (let unit = 0; unit < state.cops.length; unit++) {
-          const cop = state.cops[unit];
-          for (const [dx, dy] of DIRS) {
-            const x = cop.x + dx;
-            const y = cop.y + dy;
-            if (!this.grid.isWalkable(x, y)) continue;
-            if (state.cops.some((other) => other !== cop && other.x === x && other.y === y)) continue;
-            moves.push({ unit, x, y });
-          }
+      const phase = state.phase;
+      const w = this.w;
+      const h = this.h;
+      const tiles = this.grid.tiles;
+      const stamp = this.bfsStamp;
+      const dist = this.bfsDist;
+      const queue = this.bfsQueue;
+      const block = this.blockStamp;
+      const target = this.targetStamp;
+      this.occId = (this.occId + 1) | 0;
+      const occId = this.occId;
+
+      if (phase === 'hunters') {
+        for (const cop of state.cops) block[cop.y * w + cop.x] = occId;
+        for (const fugitive of state.fugitives) {
+          if (fugitive.status === 'active') target[fugitive.y * w + fugitive.x] = occId;
         }
       } else {
-        for (let unit = 0; unit < state.fugitives.length; unit++) {
-          const fugitive = state.fugitives[unit];
-          if (fugitive.status !== 'active') continue;
-          for (const [dx, dy] of DIRS) {
-            const x = fugitive.x + dx;
-            const y = fugitive.y + dy;
-            if (!this.grid.isWalkable(x, y)) continue;
-            if (state.cops.some((cop) => cop.x === x && cop.y === y)) continue;
-            if (state.fugitives.some((other) =>
-              other !== fugitive && other.status === 'active' && other.x === x && other.y === y)) continue;
-            moves.push({ unit, x, y });
-          }
+        for (const cop of state.cops) block[cop.y * w + cop.x] = occId;
+        for (const fugitive of state.fugitives) {
+          if (fugitive.status === 'active') block[fugitive.y * w + fugitive.x] = occId;
         }
       }
-      if (moves.length === 0) return moves;
 
       const killerMoves = (ply >= 0 && ply < this.killers.length) ? this.killers[ply] : null;
-      for (const move of moves) {
-        move._order = this._moveScore(state, move);
-        if (killerMoves && killerMoves.includes(this._moveKey(move)) && move._order < 100000) {
-          move._order += 50000;
+      const units = phase === 'hunters' ? state.cops : state.fugitives;
+
+      for (let unit = 0; unit < units.length; unit++) {
+        const actor = units[unit];
+        if (phase === 'fugitives' && actor.status !== 'active') continue;
+        const maxSteps = maxStepsForStamina(actor.stamina ?? STAMINA_MAX);
+        this.visitId = (this.visitId + 1) | 0;
+        const visitId = this.visitId;
+        let head = 0;
+        let tail = 0;
+        const startId = actor.y * w + actor.x;
+        stamp[startId] = visitId;
+        dist[startId] = 0;
+        queue[tail++] = startId;
+        const unitMoves = [];
+
+        while (head < tail) {
+          const id = queue[head++];
+          const d = dist[id];
+          if (d >= maxSteps) continue;
+          const x = id % w;
+          const y = (id - x) / w;
+          for (let dir = 0; dir < 4; dir++) {
+            const nx = x + DIRS[dir][0];
+            const ny = y + DIRS[dir][1];
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+            const tile = tiles[ny][nx];
+            if (tile === TILE.WALL) continue;
+            const nid = ny * w + nx;
+            if (stamp[nid] === visitId) continue;
+            if (block[nid] === occId) continue;
+            const steps = d + 1;
+            const isTarget = phase === 'hunters'
+              ? target[nid] === occId
+              : tile === TILE.EXIT;
+            stamp[nid] = visitId;
+            dist[nid] = steps;
+            if (!isTarget) queue[tail++] = nid;
+
+            const move = { unit, x: nx, y: ny, steps };
+            let order = this._moveScore(state, move);
+            if (killerMoves && killerMoves.includes(this._moveKey(move)) && order < 100000) {
+              order += 50000;
+            }
+            move._order = order;
+            unitMoves.push(move);
+          }
         }
+
+        if (unitMoves.length > this.unitCap) {
+          unitMoves.sort((a, b) => b._order - a._order);
+          unitMoves.length = this.unitCap;
+        }
+        for (const move of unitMoves) moves.push(move);
       }
-      moves.sort((a, b) => b._order - a._order);
+
+      if (moves.length > 1) moves.sort((a, b) => b._order - a._order);
       if (Number.isFinite(limit)) return moves.slice(0, limit);
       return moves;
     }
@@ -1459,6 +1534,8 @@
     }
 
     _moveScore(state, move) {
+      const steps = move.steps || 1;
+      const staminaPenalty = staminaCost(steps) * 0.15;
       if (state.phase === 'hunters') {
         if (state.fugitives.some((fugitive) =>
           fugitive.status === 'active' && fugitive.x === move.x && fugitive.y === move.y)) return 100000;
@@ -1470,7 +1547,7 @@
         }
         let score = 1000 - (Number.isFinite(nearest) ? nearest * 10 : 0);
         if (this.grid.isExit(move.x, move.y)) score += 150;
-        return score;
+        return score - staminaPenalty;
       }
 
       if (this.grid.isExit(move.x, move.y)) return 100000;
@@ -1486,7 +1563,7 @@
         score += Math.min(nearestHunter, 12) * 4;
         if (nearestHunter <= 1) score -= 400;
       }
-      return score;
+      return score - staminaPenalty;
     }
 
     _distanceField(origin) {
@@ -1535,8 +1612,10 @@
     }
 
     _apply(state, move) {
+      const cost = staminaCost(move.steps || 1);
       if (state.phase === 'hunters') {
         const cop = state.cops[move.unit];
+        cop.stamina = Math.max(0, (cop.stamina ?? STAMINA_MAX) - cost);
         cop.x = move.x;
         cop.y = move.y;
         const victim = state.fugitives.find((fugitive) =>
@@ -1548,6 +1627,7 @@
       }
 
       const fugitive = state.fugitives[move.unit];
+      fugitive.stamina = Math.max(0, (fugitive.stamina ?? STAMINA_MAX) - cost);
       fugitive.x = move.x;
       fugitive.y = move.y;
       if (this.grid.isExit(move.x, move.y)) {
@@ -1558,8 +1638,16 @@
         state.timeout = true;
         return;
       }
-      state.phase = 'hunters';
       state.round += 1;
+      for (const cop of state.cops) {
+        cop.stamina = Math.min(STAMINA_MAX, (cop.stamina ?? STAMINA_MAX) + STAMINA_REGEN);
+      }
+      for (const other of state.fugitives) {
+        if (other.status === 'active') {
+          other.stamina = Math.min(STAMINA_MAX, (other.stamina ?? STAMINA_MAX) + STAMINA_REGEN);
+        }
+      }
+      state.phase = 'hunters';
     }
 
     _evaluate(state) {
@@ -1587,8 +1675,12 @@
       let bestFugitiveScore = -Infinity;
       let totalFugitiveScore = 0;
       const copWeights = this.copWeights;
+      let copStaminaTotal = 0;
+      for (const cop of state.cops) copStaminaTotal += cop.stamina ?? STAMINA_MAX;
+      let fugitiveStaminaTotal = 0;
 
       for (const fugitive of active) {
+        fugitiveStaminaTotal += fugitive.stamina ?? STAMINA_MAX;
         let exitScore = 0;
         if (hasExits) {
           const nearestExitDistance = this._exitDistanceAt(fugitive.x, fugitive.y);
@@ -1681,6 +1773,10 @@
       }
       base -= fugitiveClumping * 10;
 
+      // Stamina is future mobility: a side with fresher units can still
+      // sprint, while an exhausted side is limited to one tile per turn.
+      base += (fugitiveStaminaTotal / active.length - copStaminaTotal / state.cops.length) * 0.45;
+
       if (state.phase === 'hunters' && active.length > 1) {
         const canCapture = state.cops.some((cop) =>
           active.some((fugitive) => manhattan(cop, fugitive) === 1));
@@ -1708,12 +1804,17 @@
       const active = fugitives.filter((fugitive) => fugitive.status === 'active');
       if (active.length === 0) return null;
       const state = {
-        cops: cops.map((cop) => ({ x: cop.x, y: cop.y })),
+        cops: cops.map((cop) => ({
+          x: cop.x,
+          y: cop.y,
+          stamina: cop.stamina ?? STAMINA_MAX
+        })),
         fugitives: active.map((actor, index) => ({
           id: actor.id || `f${index}`,
           x: actor.x,
           y: actor.y,
-          status: 'active'
+          status: 'active',
+          stamina: actor.stamina ?? STAMINA_MAX
         })),
         phase: 'fugitives',
         round,
@@ -1722,7 +1823,7 @@
       };
       const search = new AdversarialSearch(grid, 'fugitives', this.difficulty, this.random);
       const move = search.bestMove(state);
-      return move ? { unit: move.unit, x: move.x, y: move.y } : null;
+      return move ? { unit: move.unit, x: move.x, y: move.y, steps: move.steps || 1 } : null;
     }
   }
 
@@ -1738,12 +1839,17 @@
       const active = fugitives.filter((fugitive) => fugitive.status === 'active');
       if (active.length === 0) return null;
       const state = {
-        cops: cops.map((cop) => ({ x: cop.x, y: cop.y })),
+        cops: cops.map((cop) => ({
+          x: cop.x,
+          y: cop.y,
+          stamina: cop.stamina ?? STAMINA_MAX
+        })),
         fugitives: active.map((actor, index) => ({
           id: actor.id || `f${index}`,
           x: actor.x,
           y: actor.y,
-          status: 'active'
+          status: 'active',
+          stamina: actor.stamina ?? STAMINA_MAX
         })),
         phase: 'hunters',
         round,
@@ -1752,7 +1858,7 @@
       };
       const search = new AdversarialSearch(grid, 'hunters', this.difficulty, this.random);
       const move = search.bestMove(state);
-      return move ? { unit: move.unit, x: move.x, y: move.y } : null;
+      return move ? { unit: move.unit, x: move.x, y: move.y, steps: move.steps || 1 } : null;
     }
   }
 
@@ -1777,6 +1883,7 @@
       this.outcome = null;
       this.roundLimit = 0;
       this.endReason = null;
+      this._reachCache = new Map();
     }
 
     newGame(settings = this.settings) {
@@ -1787,10 +1894,13 @@
       this.playerSide = settings.side === 'fugitives' ? 'fugitives' : 'hunters';
       this.grid = new Grid(this.settings.size, this.settings.size);
       const spawns = MapGenerator.generate(this.grid, this.rng, this.settings);
-      this.cops = spawns.cops.map((cell, index) => ({ id: `c${index}`, x: cell.x, y: cell.y }));
-      this.fugitives = spawns.fugitives.map((cell, index) => ({
-        id: `f${index}`, x: cell.x, y: cell.y, status: 'active'
+      this.cops = spawns.cops.map((cell, index) => ({
+        id: `c${index}`, x: cell.x, y: cell.y, stamina: STAMINA_MAX
       }));
+      this.fugitives = spawns.fugitives.map((cell, index) => ({
+        id: `f${index}`, x: cell.x, y: cell.y, status: 'active', stamina: STAMINA_MAX
+      }));
+      this._reachCache.clear();
       this.hunterAI.difficulty = settings.difficulty;
       this.hunterAI.random = this.rng;
       this.fugitiveAI.difficulty = settings.difficulty;
@@ -1858,6 +1968,58 @@
       return this.cops.includes(unit) ? this.copMoves(unit) : this.fugitiveMoves(unit);
     }
 
+    reachableMoves(unit) {
+      if (!unit) return [];
+      if (!this._reachCache) this._reachCache = new Map();
+      const cached = this._reachCache.get(unit.id);
+      if (cached) return cached;
+
+      const isCop = this.cops.includes(unit);
+      const maxSteps = maxStepsForStamina(unit.stamina ?? STAMINA_MAX);
+      const w = this.grid.w;
+      const h = this.grid.h;
+      const blocked = new Set();
+      if (isCop) {
+        for (const other of this.cops) {
+          if (other !== unit) blocked.add(other.y * w + other.x);
+        }
+      } else {
+        for (const cop of this.cops) blocked.add(cop.y * w + cop.x);
+        for (const other of this.fugitives) {
+          if (other !== unit && other.status === 'active') blocked.add(other.y * w + other.x);
+        }
+      }
+
+      const startId = unit.y * w + unit.x;
+      const distances = new Map([[startId, 0]]);
+      const queue = [startId];
+      const results = [];
+      let head = 0;
+      while (head < queue.length) {
+        const id = queue[head++];
+        const distance = distances.get(id);
+        if (distance >= maxSteps) continue;
+        const x = id % w;
+        const y = (id - x) / w;
+        for (const [dx, dy] of DIRS) {
+          const nx = x + dx;
+          const ny = y + dy;
+          if (!this.grid.isWalkable(nx, ny)) continue;
+          const nextId = ny * w + nx;
+          if (distances.has(nextId) || blocked.has(nextId)) continue;
+          const tile = this.grid.tile(nx, ny);
+          const isFugitiveTarget = isCop && this.fugitiveAt(nx, ny) !== null;
+          const isExitTarget = !isCop && tile === TILE.EXIT;
+          const steps = distance + 1;
+          distances.set(nextId, steps);
+          results.push({ x: nx, y: ny, steps, cost: staminaCost(steps) });
+          if (!isFugitiveTarget && !isExitTarget) queue.push(nextId);
+        }
+      }
+      this._reachCache.set(unit.id, results);
+      return results;
+    }
+
     canAnyHunterMove() {
       return this.cops.some((cop) => this.copMoves(cop).length > 0);
     }
@@ -1916,7 +2078,18 @@
       if (!cop) return { kind: 'ignored' };
       const target = { x: cop.x + dx, y: cop.y + dy };
       if (!this.copMoves(cop).some((cell) => same(cell, target))) return { kind: 'blocked' };
-      const result = this._applyHunterMove(cop, target);
+      const result = this._applyHunterMove(cop, target, 1);
+      this.lastMovedUnitId = cop.id;
+      return result;
+    }
+
+    moveSelectedCopTo(x, y) {
+      if (this.phase !== 'hunters' || this.playerSide !== 'hunters') return { kind: 'ignored' };
+      const cop = this.copById(this.selectedUnitId);
+      if (!cop) return { kind: 'ignored' };
+      const target = this.reachableMoves(cop).find((cell) => cell.x === x && cell.y === y);
+      if (!target) return { kind: 'blocked' };
+      const result = this._applyHunterMove(cop, { x, y }, target.steps);
       this.lastMovedUnitId = cop.id;
       return result;
     }
@@ -1927,15 +2100,28 @@
       if (!fugitive) return { kind: 'ignored' };
       const target = { x: fugitive.x + dx, y: fugitive.y + dy };
       if (!this.fugitiveMoves(fugitive).some((cell) => same(cell, target))) return { kind: 'blocked' };
-      const result = this._applyFugitiveMove(fugitive, target);
+      const result = this._applyFugitiveMove(fugitive, target, 1);
       this.lastMovedUnitId = fugitive.id;
       return result;
     }
 
-    _applyHunterMove(cop, target) {
+    moveSelectedFugitiveTo(x, y) {
+      if (this.phase !== 'fugitives' || this.playerSide !== 'fugitives') return { kind: 'ignored' };
+      const fugitive = this.fugitiveById(this.selectedUnitId);
+      if (!fugitive) return { kind: 'ignored' };
+      const target = this.reachableMoves(fugitive).find((cell) => cell.x === x && cell.y === y);
+      if (!target) return { kind: 'blocked' };
+      const result = this._applyFugitiveMove(fugitive, { x, y }, target.steps);
+      this.lastMovedUnitId = fugitive.id;
+      return result;
+    }
+
+    _applyHunterMove(cop, target, steps = 1) {
+      cop.stamina = Math.max(0, (cop.stamina ?? STAMINA_MAX) - staminaCost(steps));
       const victim = this.fugitiveAt(target.x, target.y);
       cop.x = target.x;
       cop.y = target.y;
+      if (this._reachCache) this._reachCache.clear();
       if (victim) {
         victim.status = 'caught';
         this.caught += 1;
@@ -1948,9 +2134,11 @@
       return { kind: victim ? 'capture' : 'moved', captured: Boolean(victim) };
     }
 
-    _applyFugitiveMove(fugitive, target) {
+    _applyFugitiveMove(fugitive, target, steps = 1) {
+      fugitive.stamina = Math.max(0, (fugitive.stamina ?? STAMINA_MAX) - staminaCost(steps));
       fugitive.x = target.x;
       fugitive.y = target.y;
+      if (this._reachCache) this._reachCache.clear();
       if (this.grid.isExit(target.x, target.y)) {
         fugitive.status = 'escaped';
         this.escaped += 1;
@@ -1964,8 +2152,21 @@
         return { kind: 'timeout', gameOver: true };
       }
       this.round += 1;
+      this._recoverStamina();
       this.beginHunterPhase();
       return { kind: 'moved' };
+    }
+
+    _recoverStamina() {
+      for (const cop of this.cops) {
+        cop.stamina = Math.min(STAMINA_MAX, (cop.stamina ?? STAMINA_MAX) + STAMINA_REGEN);
+      }
+      for (const fugitive of this.fugitives) {
+        if (fugitive.status === 'active') {
+          fugitive.stamina = Math.min(STAMINA_MAX, (fugitive.stamina ?? STAMINA_MAX) + STAMINA_REGEN);
+        }
+      }
+      if (this._reachCache) this._reachCache.clear();
     }
 
     skipHunterPhase() {
@@ -1979,6 +2180,7 @@
         return;
       }
       this.round += 1;
+      this._recoverStamina();
       this.beginHunterPhase();
     }
 
@@ -1998,7 +2200,12 @@
         this.beginFugitivePhase();
         return { kind: 'skipped' };
       }
-      return this._applyHunterMove(cop, { x: choice.x, y: choice.y });
+      const target = this.reachableMoves(cop).find((cell) => cell.x === choice.x && cell.y === choice.y);
+      if (!target) {
+        this.beginFugitivePhase();
+        return { kind: 'skipped' };
+      }
+      return this._applyHunterMove(cop, { x: choice.x, y: choice.y }, target.steps);
     }
 
     aiFugitiveStep() {
@@ -2018,7 +2225,12 @@
         this.skipFugitivePhase();
         return { kind: 'skipped' };
       }
-      return this._applyFugitiveMove(fugitive, { x: choice.x, y: choice.y });
+      const target = this.reachableMoves(fugitive).find((cell) => cell.x === choice.x && cell.y === choice.y);
+      if (!target) {
+        this.skipFugitivePhase();
+        return { kind: 'skipped' };
+      }
+      return this._applyFugitiveMove(fugitive, { x: choice.x, y: choice.y }, target.steps);
     }
 
     finish(reason = 'caught') {
@@ -2325,12 +2537,21 @@
       return `Fugitive ${game.fugitives.indexOf(unit) + 1}`;
     }
 
+    function staminaHint(unit) {
+      if (!unit) return '';
+      const stamina = Math.round(unit.stamina ?? STAMINA_MAX);
+      const steps = maxStepsForStamina(stamina);
+      return `Stamina ${stamina}/${STAMINA_MAX} (up to ${steps} tile${steps === 1 ? '' : 's'})`;
+    }
+
     function updateTurnMessage() {
       if (!game || game.phase === 'over') return;
       if (game.phase === 'hunters') {
         if (game.playerSide === 'hunters') {
           const unit = game.selectedUnit();
-          setStatus(unit ? `${unitLabel(unit)} - move it.` : 'Choose a hunter to move.');
+          setStatus(unit
+            ? `${unitLabel(unit)} - ${staminaHint(unit)}. Click a highlighted tile to move.`
+            : 'Choose a hunter to move.');
         } else {
           setStatus('The hunters are moving...');
         }
@@ -2338,7 +2559,9 @@
       }
       if (game.playerSide === 'fugitives') {
         const unit = game.selectedUnit();
-        setStatus(unit ? `${unitLabel(unit)} - move it.` : 'Choose a fugitive to move.');
+        setStatus(unit
+          ? `${unitLabel(unit)} - ${staminaHint(unit)}. Click a highlighted tile to move.`
+          : 'Choose a fugitive to move.');
       } else {
         setStatus(plural('The fugitive is on the move...', 'The fugitives are on the move...'));
       }
@@ -2455,10 +2678,72 @@
       startPhase();
     }
 
+    function performHunterMoveTo(x, y) {
+      if (!game || game.phase !== 'hunters' || game.playerSide !== 'hunters') return;
+      const hunter = game.selectedUnit();
+      const result = game.moveSelectedCopTo(x, y);
+      if (result.kind === 'blocked') {
+        if (hunter) {
+          view.nudge = { id: hunter.id, x: Math.sign(x - hunter.x) * 8, y: Math.sign(y - hunter.y) * 8 };
+        }
+        return;
+      }
+      if (result.kind === 'ignored') return;
+      syncVisuals();
+      updateHud();
+      if (game.phase === 'over') {
+        scheduleResult();
+        return;
+      }
+      startPhase();
+    }
+
+    function performFugitiveMoveTo(x, y) {
+      if (!game || game.phase !== 'fugitives' || game.playerSide !== 'fugitives') return;
+      const fugitive = game.selectedUnit();
+      const result = game.moveSelectedFugitiveTo(x, y);
+      if (result.kind === 'blocked') {
+        if (fugitive) {
+          view.nudge = { id: fugitive.id, x: Math.sign(x - fugitive.x) * 8, y: Math.sign(y - fugitive.y) * 8 };
+        }
+        return;
+      }
+      if (result.kind === 'ignored') return;
+      syncVisuals();
+      updateHud();
+      if (game.phase === 'over') {
+        scheduleResult();
+        return;
+      }
+      startPhase();
+    }
+
     function performMove(dx, dy) {
       if (!game) return;
       if (game.phase === 'hunters' && game.playerSide === 'hunters') performHunterMove(dx, dy);
       else if (game.phase === 'fugitives' && game.playerSide === 'fugitives') performFugitiveMove(dx, dy);
+    }
+
+    function performMoveFar(dx, dy) {
+      if (!game) return;
+      const side = game.playerSide;
+      if (game.phase !== side) return;
+      const unit = game.selectedUnit();
+      if (!unit) return;
+      let best = null;
+      for (const target of game.reachableMoves(unit)) {
+        const tdx = target.x - unit.x;
+        const tdy = target.y - unit.y;
+        if (dx !== 0) {
+          if (tdy !== 0 || Math.sign(tdx) !== Math.sign(dx)) continue;
+        } else if (tdx !== 0 || Math.sign(tdy) !== Math.sign(dy)) {
+          continue;
+        }
+        if (!best || target.steps > best.steps) best = target;
+      }
+      if (!best) return;
+      if (side === 'hunters') performHunterMoveTo(best.x, best.y);
+      else performFugitiveMoveTo(best.x, best.y);
     }
 
     function selectUnit(id) {
@@ -2555,7 +2840,8 @@
       const direction = directionForKey(event);
       if (!direction) return;
       event.preventDefault();
-      performMove(direction[0], direction[1]);
+      if (event.shiftKey) performMoveFar(direction[0], direction[1]);
+      else performMove(direction[0], direction[1]);
     });
 
     els.restart.addEventListener('click', restart);
@@ -2627,7 +2913,7 @@
 
     function targetsFor(unit) {
       if (!game || !unit) return [];
-      return game.movesFor(unit);
+      return game.reachableMoves(unit);
     }
 
     function unitVisual(unit) {
@@ -2645,12 +2931,8 @@
           selectUnit(cop.id);
           return;
         }
-        const selected = game.selectedUnit();
-        if (!selected) return;
-        const dx = cell.x - selected.x;
-        const dy = cell.y - selected.y;
-        if (Math.abs(dx) + Math.abs(dy) !== 1) return;
-        performHunterMove(dx, dy);
+        if (!game.selectedUnit()) return;
+        performHunterMoveTo(cell.x, cell.y);
         return;
       }
       if (game.playerSide === 'fugitives' && game.phase === 'fugitives') {
@@ -2659,12 +2941,8 @@
           selectUnit(fugitive.id);
           return;
         }
-        const selected = game.selectedUnit();
-        if (!selected) return;
-        const dx = cell.x - selected.x;
-        const dy = cell.y - selected.y;
-        if (Math.abs(dx) + Math.abs(dy) !== 1) return;
-        performFugitiveMove(dx, dy);
+        if (!game.selectedUnit()) return;
+        performFugitiveMoveTo(cell.x, cell.y);
       }
     }
 
@@ -2798,7 +3076,7 @@
       if (tile === TILE.EXIT) drawExit(x + cell / 2, y + cell / 2, cell);
     }
 
-    function drawActor(position, color, letter, cell, ox, oy, offsetX = 0, offsetY = 0) {
+    function drawActor(position, color, letter, cell, ox, oy, offsetX = 0, offsetY = 0, stamina = STAMINA_MAX) {
       const cx = ox + (position.x + 0.5) * cell + offsetX;
       const cy = oy + (position.y + 0.5) * cell + offsetY;
       const radius = cell * 0.32;
@@ -2830,6 +3108,17 @@
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(letter, cx, cy + radius * 0.06);
+
+      const ratio = clamp((stamina ?? STAMINA_MAX) / STAMINA_MAX, 0, 1);
+      const barW = cell * 0.52;
+      const barH = Math.max(2, cell * 0.065);
+      const barX = cx - barW / 2;
+      const barY = cy + radius * 1.05;
+      fillRound(barX, barY, barW, barH, barH / 2, 'rgba(0, 0, 0, 0.55)');
+      if (ratio > 0) {
+        fillRound(barX, barY, barW * ratio, barH, barH / 2,
+          ratio > 0.5 ? '#66fa9f' : ratio > 0.2 ? '#ffd166' : '#ff6b6b');
+      }
       ctx.restore();
     }
 
@@ -2908,7 +3197,8 @@
         const nudged = view.nudge.id === fugitive.id;
         drawActor(visual, COLORS.fugitive, 'F', cell, ox, oy,
           nudged ? view.nudge.x : 0,
-          nudged ? view.nudge.y : 0);
+          nudged ? view.nudge.y : 0,
+          fugitive.stamina);
       }
 
       for (const cop of game.cops) {
@@ -2917,7 +3207,8 @@
         const nudged = view.nudge.id === cop.id;
         drawActor(visual, COLORS.hunter, 'H', cell, ox, oy,
           nudged ? view.nudge.x : 0,
-          nudged ? view.nudge.y : 0);
+          nudged ? view.nudge.y : 0,
+          cop.stamina);
       }
 
       if (focus) {
@@ -2990,7 +3281,8 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       Grid, Pathfinding, MapGenerator, FugitiveAI, HunterAI, Game,
-      AI, TILE, DIRS, same, manhattan, chebyshev, makeRng, COLS, ROWS, MAX_ACTORS
+      AI, TILE, DIRS, same, manhattan, chebyshev, makeRng, COLS, ROWS, MAX_ACTORS,
+      STAMINA_MAX, STAMINA_REGEN, MAX_TURN_STEPS, staminaCost, maxStepsForStamina
     };
   } else if (typeof document !== 'undefined') {
     if (document.readyState === 'loading') {
